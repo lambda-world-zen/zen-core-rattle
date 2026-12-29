@@ -1,0 +1,61 @@
+//! The only ways out of a turn that has no network. Outside, Zen listens on one
+//! socket per door. Inside, this same program listens on the door's port and
+//! passes every connection to its socket, then runs the CLI.
+use std::fs;
+use std::io;
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::thread;
+use crate::program::Program;
+
+pub const PROGRAM: &str = "/run/zen-core";
+pub fn socket_inside(port: u16) -> PathBuf { PathBuf::from(format!("/run/zen-door-{}", port)) }
+
+pub struct Door { pub port: u16, pub socket: PathBuf }
+
+impl Door {
+    /// `<port>=<socket>`
+    pub fn parse(text: &str) -> io::Result<Door> {
+        let wrong = format!("--door {}: expected <port>=<socket>", text);
+        let Some((port, socket)) = text.split_once('=') else { return Err(io::Error::other(wrong)); };
+        let Ok(port) = port.parse::<u16>() else { return Err(io::Error::other(wrong)); };
+        let socket = fs::canonicalize(socket)?;
+        if !fs::metadata(&socket)?.file_type().is_socket() { return Err(io::Error::other(wrong)); }
+        Ok(Door { port, socket })
+    }
+}
+
+/// Runs inside the sandbox: `zen-core inside <port,port,...> <command...>`
+pub fn inside(ports: &str, command: &str, rest: &[&str]) -> io::Result<u8> {
+    for port in ports.split(',') {
+        if port.is_empty() { continue; }
+        let Ok(port) = port.parse::<u16>() else { return Err(io::Error::other(format!("bad port {}", port))); };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        thread::spawn_detached(move || {
+            loop {
+                if let Ok((caller, _)) = listener.accept() {
+                    thread::spawn_detached(move || { let _ = pass(caller, port); });
+                }
+            }
+        });
+    }
+    let mut program = Program::new(command);
+    program.args(rest);
+    program.status()
+}
+
+fn pass(caller: TcpStream, port: u16) -> io::Result<()> {
+    let outside = UnixStream::connect(socket_inside(port))?;
+    let (mut from, mut to) = (caller.try_clone()?, outside.try_clone()?);
+    let sending = thread::spawn(move || {
+        let _ = io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Write);
+    });
+    let (mut from, mut to) = (outside, caller);
+    let _ = io::copy(&mut from, &mut to);
+    let _ = to.shutdown(Shutdown::Both);
+    sending.join();
+    Ok(())
+}

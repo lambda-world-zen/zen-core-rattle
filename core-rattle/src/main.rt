@@ -1,0 +1,286 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! Starts one agent turn so that the kernel refuses every write outside its
+//! workspace, its scratch folder and its own conversation.
+//!
+//!   zen-core run [--hide-sign-in] [--read-own [--read <path>]...] [--no-network [--door <port>=<socket>]...] claude|codex <workspace> <scratch> <config home> -- <command...>
+//!
+//! The command is the unmodified CLI. It and all it starts see the whole disk
+//! read-only, except those folders. With `--read-own` they see only the system,
+//! those folders and the paths given with `--read`. With `--no-network` they reach only the doors.
+use std::env;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{PathBuf, RefPath};
+use std::process::ExitCode;
+
+mod doors;
+mod grant;
+mod program;
+use doors::Door;
+use grant::{Cli, Grant, Options};
+use program::Program;
+
+const USAGE: &str = "usage: zen-core run [--hide-sign-in] [--read-own [--read <path>]...] [--no-network [--door <port>=<socket>]...] claude|codex <workspace> <scratch> <config home> -- <command...>";
+const FAILED: u8 = 125;
+
+fn main() -> u8 {
+    let words: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<&str> = Vec::new();
+    for word in words.iter() { args.push(word.as_str()); }
+    if args.len() >= 3 && args[0] == "inside" {
+        return match doors::inside(args[1], args[2], &args[3..]) {
+            Ok(code) => code,
+            Err(error) => { eprintln!("zen-core: {}: {}", args[2], error); FAILED }
+        };
+    }
+    let error = match run(&args) { Err(error) => error, Ok(error) => error };
+    eprintln!("zen-core: {}", error);
+    FAILED
+}
+
+/// Becomes the confined command. Whatever it returns is the reason that it could not.
+fn run(args: &[&str]) -> io::Result<io::Error> {
+    if args.is_empty() || args[0] != "run" { return Err(io::Error::other(USAGE)); }
+    let mut options = Options { hide_sign_in: false, read_own: false, also_read: Vec::new(), doors: None };
+    let mut at = 1usize;
+    while at < args.len() && args[at].starts_with("--") {
+        let flag = args[at];
+        if flag == "--hide-sign-in" { options.hide_sign_in = true; }
+        else if flag == "--read-own" { options.read_own = true; }
+        else if flag == "--no-network" { if options.doors.is_none() { options.doors = Some(Vec::new()); } }
+        else if flag == "--read" && at + 1 < args.len() { at += 1; options.also_read.push(String::from(args[at])); }
+        else if flag == "--door" && at + 1 < args.len() {
+            at += 1;
+            let door = Door::parse(args[at])?;
+            let mut doors = options.doors.take().unwrap_or_default();
+            doors.push(door);
+            options.doors = Some(doors);
+        } else { return Err(io::Error::other(USAGE)); }
+        at += 1;
+    }
+    let left = &args[at..];
+    if left.len() < 6 || left[4] != "--" { return Err(io::Error::other(USAGE)); }
+    let grant = Grant::new(Cli::parse(left[0])?, left[1], left[2], left[3], options)?;
+    start(&grant, left[5], &left[6..])
+}
+
+/// Replaces this process with the confined command, or says why it could not.
+fn start(grant: &Grant, command: &str, rest: &[&str]) -> io::Result<io::Error> {
+    let mut sandbox = as_workspace_group(grant.workspace());
+    // bwrap sets no_new_privs, so sudo inside is an ordinary program that fails.
+    // Dropping capabilities does the same for a CLI that already runs as root.
+    sandbox.args(&["--die-with-parent", "--unshare-pid", "--unshare-ipc", "--cap-drop", "ALL"]);
+    if grant.readable().is_none() { sandbox.args(&["--ro-bind", "/", "/"]); } else { system_only(&mut sandbox)?; }
+    sandbox.args(&["--dev", "/dev", "--proc", "/proc"]);
+    // All of /proc except the processes themselves sets up the whole machine, and
+    // root may write it without any capability: core_pattern alone names a program
+    // to run outside. Listed from the live kernel, so a new entry is covered too.
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let process = name.as_os_str().as_bytes().iter().all(|byte: &u8| byte.is_ascii_digit());
+        // An entry whose kind cannot be told is a process that has just ended.
+        let link = match entry.file_type() { Ok(kind) => kind.is_symlink(), Err(_) => true };
+        if !process && !link { sandbox.same("--ro-bind", entry.path().as_path()); }
+    }
+
+    // A read-only disk does not stop anyone from talking to a socket on it.
+    // systemd, D-Bus, Docker and tmux would each run a command outside for root.
+    sandbox.args(&["--tmpfs", "/run"]);
+    if let Ok(resolver) = fs::canonicalize("/etc/resolv.conf") {
+        if resolver.starts_with("/run") { sandbox.same("--ro-bind", resolver.as_path()); }
+    }
+    if let Some(doors) = grant.doors() {
+        sandbox.args(&["--unshare-net", "--ro-bind"]);
+        sandbox.path(env::current_exe()?.as_path());
+        sandbox.arg(doors::PROGRAM);
+        for door in doors.iter() {
+            sandbox.arg("--bind");
+            sandbox.path(door.socket.as_path());
+            sandbox.path(doors::socket_inside(door.port).as_path());
+        }
+    }
+    for shared in ["/tmp", "/var/tmp"] {
+        sandbox.arg("--bind");
+        sandbox.path(grant.temp());
+        sandbox.arg(shared);
+    }
+    if grant.readable().is_none() {
+        // Sockets elsewhere on the disk: a terminal manager's types into a shell that
+        // is not confined. One opened after the turn starts is not covered.
+        for socket in listening_sockets().iter() {
+            sandbox.args(&["--ro-bind", "/dev/null"]);
+            sandbox.path(socket.as_path());
+        }
+        // Nor does it stop a login to this machine from inside it.
+        if let Some(home) = env::var_os("HOME") {
+            let keys = PathBuf::from(home).join(".ssh");
+            if keys.is_dir() { sandbox.arg("--tmpfs"); sandbox.path(keys.as_path()); }
+        }
+    }
+
+    // The CLI may write anywhere in its config home, but only on a layer that
+    // vanishes with the turn. Settings, hooks, plugins and shell snapshots are
+    // read by agents that are not confined, so a change to them must not last.
+    match grant.readable() {
+        None => vanishing(&mut sandbox, grant.config()),
+        Some(paths) => {
+            sandbox.arg("--tmpfs");
+            sandbox.path(grant.config());
+            for path in paths.iter() {
+                // The CLIs install into their own skills and plugins folders at start.
+                if path.starts_with(grant.config()) { vanishing(&mut sandbox, path.as_path()); }
+                else { sandbox.same("--ro-bind", path.as_path()); }
+            }
+        }
+    }
+    for (real, seen_at) in grant.kept().iter() {
+        sandbox.arg("--bind");
+        sandbox.path(real.as_path());
+        sandbox.path(seen_at.as_path());
+    }
+    if let Some((source, target)) = grant.private_copy() {
+        sandbox.arg("--bind");
+        sandbox.path(source.as_path());
+        sandbox.path(target.as_path());
+    }
+
+    sandbox.same("--bind", grant.workspace());
+    sandbox.same("--bind", grant.scratch());
+    keep_startup_files(grant.workspace(), &mut sandbox)?;
+    // The empty folders above the visible ones were made writable to hold them.
+    if grant.readable().is_some() { sandbox.args(&["--remount-ro", "/"]); }
+    for name in ["TMPDIR", "TMP", "TEMP"] { program::set_variable(name, grant.temp()); }
+    program::set_variable("XDG_CACHE_HOME", grant.scratch().join("cache").as_path());
+    if let Some(own) = grant.databases() { program::set_variable("CODEX_SQLITE_HOME", own); }
+    sandbox.arg("--chdir");
+    sandbox.path(grant.workspace());
+    sandbox.arg("--");
+    if let Some(doors) = grant.doors() {
+        let mut ports = String::new();
+        for door in doors.iter() {
+            if !ports.is_empty() { ports.push(','); }
+            ports.push_str(&format!("{}", door.port));
+        }
+        sandbox.args(&[doors::PROGRAM, "inside", ports.as_str()]);
+    }
+    sandbox.arg(command);
+    sandbox.args(rest);
+    Ok(sandbox.exec())
+}
+
+/// Writes to it work, and are gone when the turn ends.
+fn vanishing(sandbox: &mut Program, path: RefPath<'_>) {
+    sandbox.arg("--overlay-src");
+    sandbox.path(path);
+    sandbox.arg("--tmp-overlay");
+    sandbox.path(path);
+}
+
+/// bwrap, joined to the workspace's group when run as root. Codex runs as root in
+/// checkouts shared through a group, and without capabilities root needs the
+/// group like anyone else. Other users already have the groups they should have.
+fn as_workspace_group(workspace: RefPath<'_>) -> Program {
+    let root = match fs::metadata("/proc/self") { Ok(me) => me.uid() == 0, Err(_) => false };
+    if root {
+        if let Ok(folder) = fs::metadata(workspace) {
+            let mut command = Program::new("/usr/bin/setpriv");
+            command.arg(&format!("--groups=0,{}", folder.gid()));
+            command.args(&["--", "/usr/bin/bwrap"]);
+            return command;
+        }
+    }
+    Program::new("/usr/bin/bwrap")
+}
+
+/// An empty disk with only the system's own programs, libraries and settings.
+fn system_only(sandbox: &mut Program) -> io::Result<()> {
+    for name in ["bin", "sbin", "lib", "lib32", "lib64", "libx32", "usr", "etc", "sys"] {
+        let path = PathBuf::from("/").join(name);
+        match fs::read_link(&path) {
+            Ok(target) => { sandbox.arg("--symlink"); sandbox.path(target.as_path()); sandbox.path(path.as_path()); }
+            Err(_) => if path.is_dir() { sandbox.same("--ro-bind", path.as_path()); }
+        }
+    }
+    hide_private(PathBuf::from("/etc"), sandbox)
+}
+
+/// Hides what the system keeps from ordinary users, such as password hashes and
+/// host keys. A Codex turn runs as root, which owns them and could read them.
+fn hide_private(top: PathBuf, sandbox: &mut Program) -> io::Result<()> {
+    let mut waiting: Vec<PathBuf> = Vec::new();
+    waiting.push(top);
+    while let Some(dir) = waiting.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let about = fs::symlink_metadata(&path)?;
+            if about.is_dir() {
+                if about.mode() & 0o005 != 0o005 { sandbox.arg("--tmpfs"); sandbox.path(path.as_path()); }
+                else { waiting.push(path); }
+            } else if about.is_file() && about.mode() & 0o004 == 0 {
+                sandbox.args(&["--ro-bind", "/dev/null"]);
+                sandbox.path(path.as_path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Is something there, and is it a folder? A link is an error.
+fn real(path: RefPath<'_>) -> io::Result<Option<bool>> {
+    match fs::symlink_metadata(path) {
+        Ok(about) => if about.file_type().is_symlink() {
+            Err(io::Error::other(format!("{} is a link; the core protects only a real one", path.display())))
+        } else { Ok(Some(about.is_dir())) },
+        Err(_) => Ok(None),
+    }
+}
+
+/// Git and the CLIs run commands named in these files. An agent outside the core
+/// that works in the same folder would run them with its own rights.
+fn keep_startup_files(workspace: RefPath<'_>, sandbox: &mut Program) -> io::Result<()> {
+    let mut fixed: Vec<PathBuf> = Vec::new();
+    fixed.push(workspace.join(".claude"));
+    fixed.push(workspace.join(".codex"));
+    let git = workspace.join(".git");
+    match real(git.as_path())? {
+        // A mount cannot be renamed, so the whole folder cannot be swapped either.
+        Some(true) => {
+            sandbox.same("--bind", git.as_path());
+            fixed.push(git.join("hooks"));
+            fixed.push(git.join("config"));
+        }
+        Some(false) => fixed.push(git),
+        None => {}
+    }
+    for path in fixed.iter() {
+        if real(path.as_path())?.is_some() { sandbox.same("--ro-bind", path.as_path()); }
+        else {
+            sandbox.arg("--tmpfs");
+            sandbox.path(path.as_path());
+            sandbox.arg("--remount-ro");
+            sandbox.path(path.as_path());
+        }
+    }
+    Ok(())
+}
+
+/// Listening sockets this user can reach, except in folders replaced above.
+fn listening_sockets() -> Vec<PathBuf> {
+    let accepts_connections = "00010000";
+    let table = fs::read("/proc/net/unix").unwrap_or_default();
+    let table = String::from_utf8_lossy(&table).into_owned();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for line in table.lines() {
+        if line.split_whitespace().nth(3) != Some(accepts_connections) { continue; }
+        let Some(at) = line.find(" /") else { continue; };
+        let path = PathBuf::from(&line[at + 1..]);
+        let hidden = ["/run", "/var/run", "/tmp", "/var/tmp"].iter().any(|top: &&str| path.starts_with(*top));
+        if hidden || found.contains(&path) { continue; }
+        if let Ok(about) = fs::symlink_metadata(&path) { if about.file_type().is_socket() { found.push(path); } }
+    }
+    found
+}

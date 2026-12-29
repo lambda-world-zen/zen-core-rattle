@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+unsafe extern "C" {
+    fn execv(path: *const u8, argv: *const *const u8) -> i32;
+}
+fn main() {
+    let mut words: Vec<Vec<u8>> = Vec::new();
+    for arg in std::env::args().skip(1) {
+        let mut bytes = arg.into_bytes();
+        bytes.push(0u8);
+        words.push(bytes);
+    }
+    let mut argv: Vec<*const u8> = Vec::new();
+    for word in words.iter() { argv.push(word.as_ptr()); }
+    argv.push(std::ptr::null());
+    let failed = unsafe { execv(words[0].as_ptr(), argv.as_ptr()) };
+    println!("execv returned {}", failed);
+}

@@ -1,0 +1,119 @@
+//! Starting other programs, by the C library: Rattle has no call of its own for it.
+//! This is the only file with foreign code. No proof covers what these functions do.
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::RefPath;
+
+unsafe extern "C" {
+    fn execv(path: *const u8, argv: *const *const u8) -> i32;
+    fn setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32;
+    fn signal(number: i32, action: usize) -> usize;
+    fn posix_spawnattr_init(attributes: *mut u64) -> i32;
+    fn posix_spawnattr_setsigdefault(attributes: *mut u64, signals: *const u64) -> i32;
+    fn posix_spawnattr_setflags(attributes: *mut u64, flags: i16) -> i32;
+    fn posix_spawnp(child: *mut i32, file: *const u8, actions: *const u64, attributes: *const u64,
+        argv: *const *const u8, envp: *const *const u8) -> i32;
+    fn __errno_location() -> *const i32;
+    fn waitpid(child: i32, status: *mut i32, options: i32) -> i32;
+}
+
+const SIGPIPE: i32 = 13;
+const DEFAULT_ACTION: usize = 0;
+const SET_SIGNAL_DEFAULTS: i16 = 4;
+const INTERRUPTED: i32 = 4;
+
+/// A command line: the program, then what it is told.
+pub struct Program { words: Vec<Vec<u8>> }
+
+fn last_error() -> io::Error { io::Error::from_raw_os_error(unsafe { *__errno_location() }) }
+
+fn ended(text: &[u8]) -> Vec<u8> {
+    let mut word: Vec<u8> = text.to_vec();
+    word.push(0u8);
+    word
+}
+
+fn pointers(words: &Vec<Vec<u8>>) -> Vec<*const u8> {
+    let mut list: Vec<*const u8> = Vec::new();
+    for word in words.iter() { list.push(word.as_ptr()); }
+    list.push(std::ptr::null());
+    list
+}
+
+impl Program {
+    pub fn new(file: &str) -> Program {
+        let mut program = Program { words: Vec::new() };
+        program.arg(file);
+        program
+    }
+
+    pub fn arg(&mut self, text: &str) { self.words.push(ended(text.as_bytes())); }
+
+    pub fn args(&mut self, texts: &[&str]) { for text in texts.iter() { self.arg(*text); } }
+
+    pub fn path(&mut self, path: RefPath<'_>) { self.words.push(ended(path.as_os_str().as_bytes())); }
+
+    /// `<option> <path> <path>`: the same place, inside and out.
+    pub fn same(&mut self, option: &str, path: RefPath<'_>) {
+        self.arg(option);
+        self.path(path);
+        self.path(path);
+    }
+
+    /// No word may hold a zero byte: the program would see it cut short.
+    fn check(&self) -> io::Result<()> {
+        for word in self.words.iter() {
+            if word[..word.len() - 1].contains(&0u8) { return Err(io::Error::other("an argument holds a zero byte")); }
+        }
+        Ok(())
+    }
+
+    /// Becomes the program. Returns only if that failed.
+    pub fn exec(&self) -> io::Error {
+        if let Err(error) = self.check() { return error; }
+        let argv = pointers(&self.words);
+        // Rattle ignores SIGPIPE, and a program would inherit that.
+        unsafe { signal(SIGPIPE, DEFAULT_ACTION) };
+        unsafe { execv(self.words[0].as_ptr(), argv.as_ptr()) };
+        last_error()
+    }
+
+    /// Runs the program, found as a shell would, and gives its exit code.
+    pub fn status(&self) -> io::Result<u8> {
+        self.check()?;
+        let argv = pointers(&self.words);
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for (name, value) in std::env::vars_os() {
+            let mut entry: Vec<u8> = name.as_os_str().as_bytes().to_vec();
+            entry.push(61u8);
+            entry.extend_from_slice(value.as_os_str().as_bytes());
+            entry.push(0u8);
+            names.push(entry);
+        }
+        let envp = pointers(&names);
+        let mut attributes = [0u64; 64];
+        let mut signals = [0u64; 16];
+        signals[0] = 1u64 << 12u32;
+        let mut child = 0i32;
+        let failed = unsafe {
+            posix_spawnattr_init(attributes.as_mut_ptr());
+            posix_spawnattr_setsigdefault(attributes.as_mut_ptr(), signals.as_ptr());
+            posix_spawnattr_setflags(attributes.as_mut_ptr(), SET_SIGNAL_DEFAULTS);
+            posix_spawnp(&raw mut child, self.words[0].as_ptr(), std::ptr::null(), attributes.as_ptr(), argv.as_ptr(), envp.as_ptr())
+        };
+        if failed != 0 { return Err(io::Error::from_raw_os_error(failed)); }
+        let mut status = 0i32;
+        while unsafe { waitpid(child, &raw mut status, 0) } < 0 {
+            let error = last_error();
+            if error.raw_os_error() != Some(INTERRUPTED) { return Err(error); }
+        }
+        let signal_number = status & 127;
+        Ok((if signal_number == 0 { (status >> 8) & 255 } else { 128 + signal_number }) as u8)
+    }
+}
+
+/// Sets a variable for the program that `exec` starts.
+pub fn set_variable(name: &str, value: RefPath<'_>) {
+    let (name, value) = (ended(name.as_bytes()), ended(value.as_os_str().as_bytes()));
+    unsafe { setenv(name.as_ptr(), value.as_ptr(), 1) };
+}

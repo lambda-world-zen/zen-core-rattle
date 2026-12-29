@@ -1,0 +1,170 @@
+//! What one turn may write. A `Grant` can only be made by `new`, which checks
+//! it, so the code that builds the sandbox cannot be handed an unchecked one.
+use std::fs;
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{PathBuf, RefPath};
+
+use crate::doors::Door;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Cli { Claude, Codex }
+
+impl Cli {
+    pub fn parse(name: &str) -> io::Result<Self> {
+        match name {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            _ => Err(io::Error::other(format!("unknown CLI {name}"))),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Options {
+    pub hide_sign_in: bool,
+    /// Show the turn only the system, its own folders and `also_read`.
+    pub read_own: bool,
+    pub also_read: Vec<String>,
+    /// None: the machine's own network. Otherwise no network but these doors.
+    pub doors: Option<Vec<Door>>,
+}
+
+pub struct Grant {
+    workspace: PathBuf,
+    scratch: PathBuf,
+    temp: PathBuf,
+    config: PathBuf,
+    /// What outlives the turn: the real place, and where the CLI sees it.
+    kept: Vec<(PathBuf, PathBuf)>,
+    private_copy: Option<(PathBuf, PathBuf)>,
+    databases: Option<PathBuf>,
+    /// None: the whole disk can be read. Otherwise only these, and the system.
+    readable: Option<Vec<PathBuf>>,
+    doors: Option<Vec<Door>>,
+}
+
+/// The real folder behind a path, so a link cannot stand for another place.
+fn folder(what: &str, path: &str) -> io::Result<PathBuf> {
+    let explain = |e: io::Error| io::Error::new(e.kind(), format!("{what} {path}: {e}"));
+    let real = fs::canonicalize(path).map_err(explain)?;
+    // `/`, `/root` and `/srv` are never one agent's folder.
+    if !real.is_dir() || real.components().count() < 4 {
+        return Err(io::Error::other(format!("{what} {path} is not a folder of its own")));
+    }
+    Ok(real)
+}
+
+// This code runs outside the sandbox, in a scratch folder an earlier turn could
+// write. A link left there must not lead it to another place.
+
+/// Makes sure a folder in scratch is a real one.
+fn own_folder(path: RefPath<'_>) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(about) if about.is_dir() => Ok(()),
+        Ok(_) => { fs::remove_file(path)?; fs::create_dir(path) }
+        Err(_) => fs::create_dir(path),
+    }
+}
+
+/// Copies into scratch as a new file, never into what is already there.
+fn fresh_copy(from: RefPath<'_>, to: RefPath<'_>) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() { fs::remove_file(to)?; }
+    let mut new = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+    io::copy(&mut fs::File::open(from)?, &mut new).map(drop)
+}
+
+impl Grant {
+    pub fn new(cli: Cli, workspace: &str, scratch: &str, config: &str, options: Options) -> io::Result<Self> {
+        let workspace = folder("workspace", workspace)?;
+        let scratch = folder("scratch", scratch)?;
+        let config = fs::canonicalize(config)?;
+        for (a, b) in [(&workspace, &config), (&scratch, &config), (&workspace, &scratch)] {
+            if a.starts_with(b) || b.starts_with(a) {
+                return Err(io::Error::other(format!("{} and {} overlap", a.display(), b.display())));
+            }
+        }
+        let agent = scratch.file_name().ok_or_else(|| io::Error::other("scratch has no name"))?;
+        let temp = scratch.join("tmp");
+        own_folder(temp.as_path())?;
+
+        // The sign-in is renewed during turns, and a lost renewal signs everyone out.
+        let (sign_in, sessions) = match cli {
+            Cli::Claude => (config.join(".credentials.json"), config.join("projects").join(project_name(workspace.as_path()))),
+            Cli::Codex => (config.join("auth.json"), config.join("sessions/confined").join(agent)),
+        };
+        fs::create_dir_all(&sessions)?;
+        // Codex sorts conversations by date, not by workspace, and indexes all it can
+        // see. It sees only this agent's, stored where an unconfined Codex finds them.
+        let seen_at = match cli { Cli::Claude => sessions.clone(), Cli::Codex => config.join("sessions") };
+        let mut kept = vec![(sessions, seen_at)];
+        // Hidden: the turn cannot open the file, and a gateway outside answers for it.
+        if sign_in.is_file() {
+            let real = if options.hide_sign_in { PathBuf::from("/dev/null") } else { sign_in.clone() };
+            kept.push((real, sign_in));
+        } else if options.hide_sign_in {
+            return Err(io::Error::other(format!("no sign-in to hide at {}", sign_in.display())));
+        }
+
+        // ~/.claude.json lists commands that other Claude turns run as MCP servers.
+        // The CLI must be able to write it, so it gets a copy.
+        let state = config.with_extension("json");
+        let private_copy = if cli == Cli::Claude && config.ends_with(".claude") && state.is_file() {
+            let copy = scratch.join(".claude.json");
+            fresh_copy(state.as_path(), copy.as_path())?;
+            Some((copy, state))
+        } else { None };
+        // Codex's databases hold every agent's history, 12 GB here. Changing one byte
+        // on the vanishing layer would copy it all to memory, so this agent has its own.
+        let databases = if cli == Cli::Codex {
+            let own = scratch.join("codex-databases");
+            own_folder(own.as_path())?;
+            Some(own)
+        } else { None };
+        // Of the config home, only what sets the CLI up: the rest is other
+        // conversations, histories and logs.
+        let readable = if options.read_own {
+            let setup = match cli {
+                Cli::Claude => ["settings.json", "CLAUDE.md", "skills", "plugins", "agents", "commands"],
+                Cli::Codex => ["config.toml", "AGENTS.md", "skills", "plugins", "models_cache.json", "installation_id"],
+            };
+            let mut list = Vec::new();
+            for path in setup.iter().map(|name| config.join(name)) {
+                // The CLIs open their small files for writing: a fresh copy each turn.
+                if path.is_file() {
+                    let copies = scratch.join("cli-setup");
+                    own_folder(copies.as_path())?;
+                    let copy = copies.join(path.file_name().unwrap_or_default());
+                    fresh_copy(path.as_path(), copy.as_path())?;
+                    kept.push((copy, path));
+                } else if path.is_dir() { list.push(path); }
+            }
+            for path in &options.also_read {
+                let real = fs::canonicalize(path).map_err(|e| io::Error::new(e.kind(), format!("--read {path}: {e}")))?;
+                if [&workspace, &scratch, &config].iter().any(|own| own.starts_with(&real)) {
+                    return Err(io::Error::other(format!("--read {path} would cover the turn's own folders")));
+                }
+                list.push(real);
+            }
+            Some(list)
+        } else if options.also_read.is_empty() { None } else {
+            return Err(io::Error::other("--read needs --read-own"));
+        };
+        Ok(Self { workspace, scratch, temp, config, kept, private_copy, databases, readable, doors: options.doors })
+    }
+
+    pub fn workspace(&self) -> RefPath<'_> { self.workspace.as_path() }
+    pub fn scratch(&self) -> RefPath<'_> { self.scratch.as_path() }
+    pub fn temp(&self) -> RefPath<'_> { self.temp.as_path() }
+    pub fn config(&self) -> RefPath<'_> { self.config.as_path() }
+    pub fn kept(&self) -> &[(PathBuf, PathBuf)] { &self.kept }
+    pub fn doors(&self) -> Option<&[Door]> { self.doors.as_deref() }
+    pub fn readable(&self) -> Option<&[PathBuf]> { self.readable.as_deref() }
+    pub fn databases(&self) -> Option<RefPath<'_>> { self.databases.as_ref().map(|path: &PathBuf| path.as_path()) }
+    pub fn private_copy(&self) -> Option<&(PathBuf, PathBuf)> { self.private_copy.as_ref() }
+}
+
+/// Claude Code's own name for a workspace's conversations.
+fn project_name(workspace: RefPath<'_>) -> String {
+    workspace.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
