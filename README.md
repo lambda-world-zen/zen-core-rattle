@@ -50,9 +50,17 @@ bash core-rattle/arm64/build.sh compiler      # the port's compiler with the pat
 bash core-rattle/arm64/build.sh core ./zen-core
 ```
 
-Checked on 29 December 2026 in the Linux machine of a Mac mini and a MacBook Air: the same 224 escape checks as on x86-64
-(`arm64/check.sh`, which drives Zen's private check script) and the network check. No real Claude or Codex turn has run on it
-there yet. The proof above is of the shared source on x86-64: the port has no prover, so no proof covers the arm64 file.
+On 29 December 2026 the Mac mini and MacBook Air each passed 224 isolation checks
+and the network check in their Linux VMs. The isolation checks use
+[`arm64/check.sh`](core-rattle/arm64/check.sh) with Zen's private test harness.
+
+After an image upgrade on the **Mac mini**, Zen launched a real Codex turn in a
+disposable workspace. Codex wrote the correct sum of 317 and 112 to a file.
+The running core's SHA-256 matched the published `zen-core-rattle-aarch64` binary.
+The MacBook Air checks did not include a live agent turn.
+
+The folder proof covers shared source checked on x86-64. The arm64 port has
+no prover, and the compiled arm64 executable has no formal proof.
 
 ## Build on x86-64 Linux
 
