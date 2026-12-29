@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rules.crate.given use inside-given
+from RattleGenerated.Prelude use
+    Bool, List, cond, eqb, false, inl, inr, length, ltb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use elements, get_elem?, get_elem?-eq-get_or, get_or, lengths
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- All bytes before `i` are the same.
+abbrev pub inside {𝓁} : inside-given {𝓁, _}
+inside = record {
+  loop-i = λ now.
+      (now.i ≤ now.size) × ((j : ℕ) → j < now.i → get_or now.path.now j 0 ≡ get_or now.folder.now j 0);
+  loop-i-measure = λ now. now.size - now.i;
+}

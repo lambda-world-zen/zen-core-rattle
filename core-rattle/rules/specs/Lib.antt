@@ -1,0 +1,10 @@
+from native.List use get_or
+from RattleGenerated.Prelude use List, length, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- A path lies in a folder if it starts with the folder's bytes, and then ends or goes on with a slash (47).
+-- So /srv/one/x lies in /srv/one, and /srv/one-more doesn't.
+abbrev pub Inside : (folder path : List ℕ) → Type 0
+Inside folder path =
+    (length folder ≤ length path)
+    × ((i : ℕ) → i < length folder → get_or path i 0 ≡ get_or folder i 0)
+    × ((length path ≡ length folder) ⊎ (get_or path (length folder) 0 ≡ 47))

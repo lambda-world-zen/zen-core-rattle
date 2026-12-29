@@ -1,0 +1,42 @@
+//! Which paths lie in a folder. `specs/Lib.antt` says what that means, and Rattle proves that this code decides it
+//! for every folder and every path. Paths are real ones: absolute, with no `.`, `..`, link or slash at the end.
+#![targets("x86_64-linux")]
+
+const SLASH: u8 = 47;
+
+/// Is `path` the folder itself, or something in it?
+#[total]
+pub fn inside(folder: &[u8], path: &[u8]) -> bool
+    ensures yes { result ≡ true → specs.Inside folder.now path.now }
+    ensures no { specs.Inside folder.now path.now → result ≡ true }
+{
+    let size = folder.len();
+    if path.len() < size {
+        return false;
+    }
+    let mut i = 0;
+    while i < size {
+        if folder[i] != path[i] {
+            return false;
+        }
+        i += 1;
+    }
+    if path.len() == size {
+        return true;
+    }
+    path[size] == SLASH
+}
+
+/// Do two folders have nothing in common? If so, no path at all lies in both.
+#[total]
+pub fn apart(one: &[u8], two: &[u8]) -> bool
+    ensures { result ≡ true → (path : List ℕ) → specs.Inside one.now path → specs.Inside two.now path → ⊥ }
+{
+    if inside(one, two) {
+        return false;
+    }
+    if inside(two, one) {
+        return false;
+    }
+    true
+}

@@ -3,9 +3,11 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{PathBuf, RefPath};
 
 use crate::doors::Door;
+use rules::{apart, inside};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Cli { Claude, Codex }
@@ -55,6 +57,12 @@ fn folder(what: &str, path: &str) -> io::Result<PathBuf> {
     Ok(real)
 }
 
+/// A real path as the rules read it. Only `/` ends with a slash, and the rules want none.
+fn name(path: &PathBuf) -> &[u8] {
+    let bytes = path.as_path().as_os_str().as_bytes();
+    if bytes.len() == 1 { &bytes[..0] } else { bytes }
+}
+
 // This code runs outside the sandbox, in a scratch folder an earlier turn could
 // write. A link left there must not lead it to another place.
 
@@ -80,7 +88,8 @@ impl Grant {
         let scratch = folder("scratch", scratch)?;
         let config = fs::canonicalize(config)?;
         for (a, b) in [(&workspace, &config), (&scratch, &config), (&workspace, &scratch)] {
-            if a.starts_with(b) || b.starts_with(a) {
+            // Proved in rules/: if this lets two folders pass, no path lies in both.
+            if !apart(name(a), name(b)) {
                 return Err(io::Error::other(format!("{} and {} overlap", a.display(), b.display())));
             }
         }
@@ -141,7 +150,7 @@ impl Grant {
             }
             for path in &options.also_read {
                 let real = fs::canonicalize(path).map_err(|e| io::Error::new(e.kind(), format!("--read {path}: {e}")))?;
-                if [&workspace, &scratch, &config].iter().any(|own| own.starts_with(&real)) {
+                if inside(name(&real), name(&workspace)) || inside(name(&real), name(&scratch)) || inside(name(&real), name(&config)) {
                     return Err(io::Error::other(format!("--read {path} would cover the turn's own folders")));
                 }
                 list.push(real);

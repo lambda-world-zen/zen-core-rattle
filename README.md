@@ -4,9 +4,36 @@ Zen starts one Claude Code or Codex turn through Bubblewrap. The Rattle code
 selects writable directories, prepares read restrictions and connects allowed
 local ports to Unix sockets. It calls the C library to launch Bubblewrap.
 
-**The write rule has not been formally proved for this implementation.**
-The build uses `--unproved`. An earlier proof for a simplified policy does
-not cover this launcher, the C library, Bubblewrap or the kernel.
+## What is proved, and what isn't
+
+**Proved** (29 December 2026, with Rattle's own prover on x86-64 Linux): the folder rules in
+[`core-rattle/rules/`](core-rattle/rules). For every folder and every path, Rattle proves that
+
+- `inside` answers exactly what the specification [`rules/specs/Lib.antt`](core-rattle/rules/specs/Lib.antt) says: a path lies
+  in a folder when it starts with the folder's bytes and then ends or goes on with a slash, so `/srv/one-more` is not in `/srv/one`;
+- no path lies in two folders that `apart` lets pass, so an agent's workspace, scratch and config folders can never overlap;
+- both functions always finish, without a crash.
+
+The launcher ([`src/grant.rt`](core-rattle/src/grant.rt)) starts no agent unless those three folders are apart by this
+rule. Four deliberate mistakes put into the rules were each refused by the prover.
+
+**Not proved:**
+
+- the rest of the launcher, which builds with `--unproved`;
+- that the paths given to the rules are the real, resolved paths on disk;
+- the C library call (`execv`) that starts Bubblewrap, and Bubblewrap and the Linux kernel themselves;
+- the finished executable: it links the C library, so no Rattle verdict covers the file.
+
+Those parts are covered by tests, listed at the end, not by proof.
+
+## Check the proof
+
+On x86-64 Linux, with the kit below and a checkout of `github.com/anthropics/rattle` at the kit's revision (SOURCE):
+
+```bash
+python3 core-rattle/call-table.py "$SOURCE"
+bash core-rattle/prove.sh "$KIT" "$SOURCE" ./proof-work      # about 3 minutes the first time, then seconds
+```
 
 ## Build on x86-64 Linux
 
