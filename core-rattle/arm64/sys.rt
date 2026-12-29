@@ -1,0 +1,41 @@
+//! `src/sys.rt` for arm64 Linux, where the port can't link the C library. These are Linux's own calls, which
+//! `compiler.patch` lets the port's compiler make and `std.rt` adds to its standard library.
+use std::os::linux::processes::{execve, fork, set_signal_default, wait_for};
+
+const SIGPIPE: usize = 13;
+
+/// Becomes the program. Returns only if that failed, with the error's number.
+pub fn exec(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32 {
+    // Rattle ignores SIGPIPE, and a program would inherit that.
+    set_signal_default(SIGPIPE);
+    (0 - execve(path, argv, envp)) as i32
+}
+
+/// Starts the program beside this one, and gives its process number.
+/// If the program can't be run, the child ends with 125, since only the file's owner can change it meanwhile.
+pub fn start(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> Result<i32, i32> {
+    if !readable(path) { return Err(2); }
+    let child = fork();
+    if child < 0 { return Err((0 - child) as i32); }
+    if child == 0 {
+        // Other threads are gone here, and one may have held a lock: make no call but Linux's.
+        set_signal_default(SIGPIPE);
+        execve(path, argv, envp);
+        std::os::linux::exit_group(125u8)
+    }
+    Ok(child as i32)
+}
+
+/// Waits for that process, and gives what Linux says of its end.
+pub fn wait(child: i32) -> Result<i32, i32> {
+    let mut status = 0i32;
+    let done = wait_for(child as usize, &raw mut status);
+    if done < 0 { Err((0 - done) as i32) } else { Ok(status) }
+}
+
+fn readable(path: *const u8) -> bool {
+    let mut size = 0usize;
+    while unsafe { *path.add(size) } != 0u8 { size += 1; }
+    let text = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(path, size) }).into_owned();
+    std::fs::metadata(&text).is_ok()
+}

@@ -19,6 +19,7 @@ use std::process::ExitCode;
 mod doors;
 mod grant;
 mod program;
+mod sys;
 use doors::Door;
 use grant::{Cli, Grant, Options};
 use program::Program;
@@ -153,9 +154,9 @@ fn start(grant: &Grant, command: &str, rest: &[&str]) -> io::Result<io::Error> {
     keep_startup_files(grant.workspace(), &mut sandbox)?;
     // The empty folders above the visible ones were made writable to hold them.
     if grant.readable().is_some() { sandbox.args(&["--remount-ro", "/"]); }
-    for name in ["TMPDIR", "TMP", "TEMP"] { program::set_variable(name, grant.temp()); }
-    program::set_variable("XDG_CACHE_HOME", grant.scratch().join("cache").as_path());
-    if let Some(own) = grant.databases() { program::set_variable("CODEX_SQLITE_HOME", own); }
+    for name in ["TMPDIR", "TMP", "TEMP"] { sandbox.set(name, grant.temp()); }
+    sandbox.set("XDG_CACHE_HOME", grant.scratch().join("cache").as_path());
+    if let Some(own) = grant.databases() { sandbox.set("CODEX_SQLITE_HOME", own); }
     sandbox.arg("--chdir");
     sandbox.path(grant.workspace());
     sandbox.arg("--");

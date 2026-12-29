@@ -1,0 +1,21 @@
+--- compiler/backend/runtime/src/calls.rt
++++ compiler/backend/runtime/src/calls.rt
+@@ -308,4 +308,9 @@
+     ("setxattrat", 463, 101),
+     ("exit_group", 231, 0),
+     // End of the generated lines.
++    // Zen: starting another program and waiting for it. The logic allows none of these, so only an unproved build has them.
++    ("rt_sigaction", 13, 0),
++    ("fork_by_clone", 56, 0),
++    ("execve", 59, 0),
++    ("wait4", 61, 0),
+ ];
+--- compiler/backend/arm64/asm/entry.S
++++ compiler/backend/arm64/asm/entry.S
+@@ -58,5 +58,6 @@
+         mov     x7, x15
+         mov     x8, x14
+         cbnz    x0, 1f
++        cbz     x11, 1f                 // Zen: a fork keeps its own copy of the stack
+         sub     x28, x11, #128
+ 1:      br      x17

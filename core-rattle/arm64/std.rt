@@ -1,0 +1,24 @@
+
+/// Zen: starting another program and waiting for it. Each gives Linux's answer, below 0 if it refused.
+pub mod processes {
+    #[system_call = "execve"]
+    unsafe fn raw_execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> isize;
+    #[system_call = "fork_by_clone"]
+    unsafe fn raw_fork(flags: usize, stack: usize, parent: usize, child: usize, storage: usize) -> isize;
+    #[system_call = "wait4"]
+    unsafe fn raw_wait(child: usize, status: *mut i32, options: usize, usage: usize) -> isize;
+    #[system_call = "rt_sigaction"]
+    unsafe fn raw_sigaction(number: usize, action: *const u64, old: usize, size: usize) -> isize;
+
+    pub fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> isize { unsafe { raw_execve(path, argv, envp) } }
+
+    /// The child goes on from here too, with 0. Only SIGCHLD is passed on, and it has a copy of this stack.
+    pub fn fork() -> isize { unsafe { raw_fork(17, 0, 0, 0, 0) } }
+
+    pub fn wait_for(child: usize, status: *mut i32) -> isize { unsafe { raw_wait(child, status, 0, 0) } }
+
+    pub fn set_signal_default(number: usize) {
+        let action = [0u64; 4];
+        unsafe { raw_sigaction(number, action.as_ptr(), 0, 8) };
+    }
+}

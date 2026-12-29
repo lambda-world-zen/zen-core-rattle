@@ -1,0 +1,111 @@
+--- /workspace/lib.rt.orig	2026-12-29 11:36:40.948125975 +0000
++++ compiler/backend/arm64/src/lib.rt	2026-12-29 11:36:40.963126092 +0000
+@@ -142,6 +142,7 @@
+             match follower {
+                 // The baseline generator's, whose entries are jumps.
+                 Some(Inst::Alu(0, 8, 0, Operand::Reg(added))) if added == r => {}
++                Some(Inst::ImulBy(_, scaled, _, 5)) if scaled != r && is_table_sum(bytes, at + size, r) => {}
+                 Some(Inst::LoadSigned(4, _, a)) if a.base == r && a.scale == 2 && a.offset == 0 && a.index != decode::NONE => {
+                     if to < 0 || to > bytes.len() as i64 {
+                         return Err(format!("a table out of the code {}", describe(bytes, at)));
+@@ -241,8 +242,9 @@
+         }
+     }
+ 
+-    let needed = needed(&insts, &leads);
+-    let known = known(&insts, &leads, &is_target, &is_in_table);
++    let kept = keep_carry(&insts, &leads);
++    let needed = needed(&insts, &leads, &kept);
++    let known = known(&insts, &leads, &is_target, &is_in_table, &kept);
+     // Hardly any instruction becomes more than 16 times as long.
+     let mut out = Emitter::new(references.len() + system_calls, is_shared, is_optimized, end < 1 << 15);
+     out.is_lent = insts.iter().any(|(_, inst)| lends(inst));
+@@ -261,7 +263,7 @@
+         if let Inst::Join(d, _, _) = inst && !matches!(insts.get(k + 1), Some((_, Inst::SignsWide(_, _, v))) if *v == d) {
+             return Err(format!("32 bytes in a register {}", describe(bytes, at)));
+         }
+-        if let Err(why) = out.inst(&inst, after(&insts, k), needed[k + 1]) {
++        if let Err(why) = out.inst(&inst, after(&insts, k), needed[k + 1] && !kept[k]) {
+             return Err(format!("{} {}", why, describe(bytes, at)));
+         }
+     }
+@@ -327,15 +329,60 @@
+     !matches!(inst, Inst::Jump(_) | Inst::JumpTo(_) | Inst::JumpBy(_) | Inst::Ret | Inst::Illegal | Inst::Trap)
+ }
+ 
++/// Whether the instruction after the one at `at` adds the table's address in `r` to `rax`, and a jump there follows.
++fn is_table_sum(bytes: &[u8], at: usize, r: decode::Reg) -> bool {
++    let Some((_, size)) = decode(&bytes[at..]) else { return false };
++    let Some((sum, more)) = decode(&bytes[at + size..]) else { return false };
++    let Some((jump, _)) = decode(&bytes[at + size + more..]) else { return false };
++    matches!(sum, Inst::Alu(0, 8, 0, Operand::Reg(added)) if added == r) && matches!(jump, Inst::JumpBy(0))
++}
++
++/// The increments and decrements after which only the carry from before them is read, and nothing that they set.
++fn keep_carry(insts: &[(usize, Inst)], leads: &[u32]) -> Vec<bool> {
++    let is_step = |inst: &Inst| matches!(inst, Inst::One(0 | 1, ..));
++    let mut carry = vec![false; insts.len() + 1];
++    let mut other = vec![false; insts.len() + 1];
++    loop {
++        let mut has_changed = false;
++        for k in (0..insts.len()).rev() {
++            let inst = &insts[k].1;
++            let (mut c, mut o) = match *inst {
++                Inst::Alu(2 | 3, ..) | Inst::AluTo(2 | 3, ..) => (true, false),
++                Inst::Set(it, ..) | Inst::Cmov(it, ..) | Inst::JumpIf(it, ..) | Inst::JumpIfTo(it, ..) => (matches!(it, 2 | 3 | 6 | 7), !matches!(it, 2 | 3)),
++                _ => (false, false),
++            };
++            let keeps = matches!(effect(inst), Effect::Keeps);
++            if keeps || is_step(inst) {
++                let (next, lead) = (goes_on(inst), leads[k] != NOWHERE);
++                c = c || next && carry[k + 1] || lead && carry[leads[k] as usize];
++                o = o || keeps && (next && other[k + 1] || lead && other[leads[k] as usize]);
++            }
++            if c != carry[k] || o != other[k] {
++                carry[k] = c;
++                other[k] = o;
++                has_changed = true;
++            }
++        }
++        if !has_changed {
++            break;
++        }
++    }
++    let mut kept = vec![false; insts.len() + 1];
++    for k in 0..insts.len() {
++        kept[k] = is_step(&insts[k].1) && carry[k + 1] && !other[k + 1];
++    }
++    kept
++}
++
+ /// Whether something reads the flags as they are before each instruction, and at the end.
+-fn needed(insts: &[(usize, Inst)], leads: &[u32]) -> Vec<bool> {
++fn needed(insts: &[(usize, Inst)], leads: &[u32], kept: &[bool]) -> Vec<bool> {
+     let mut needed = vec![false; insts.len() + 1];
+     loop {
+         let mut has_changed = false;
+         for k in (0..insts.len()).rev() {
+             let inst = &insts[k].1;
+             let mut is_needed = reads(inst);
+-            if !is_needed && matches!(effect(inst), Effect::Keeps) {
++            if !is_needed && (kept[k] || matches!(effect(inst), Effect::Keeps)) {
+                 is_needed = goes_on(inst) && needed[k + 1] || leads[k] != NOWHERE && needed[leads[k] as usize];
+             }
+             if is_needed != needed[k] {
+@@ -383,7 +430,7 @@
+ }
+ 
+ /// What set the flags last, before each instruction, or what is common to all that may have.
+-fn known(insts: &[(usize, Inst)], leads: &[u32], is_target: &[bool], is_in_table: &[bool]) -> Vec<Flags> {
++fn known(insts: &[(usize, Inst)], leads: &[u32], is_target: &[bool], is_in_table: &[bool], kept: &[bool]) -> Vec<Flags> {
+     let mut known: Vec<Option<Flags>> = vec![None; insts.len() + 1];
+     // A function's start, and what only an address leads to, such as a table's entries.
+     known[0] = Some(Flags::Unknown);
+@@ -413,6 +460,7 @@
+             let Some(before) = known[k] else { continue };
+             let inst = &insts[k].1;
+             let after = match effect(inst) {
++                _ if kept[k] => before,
+                 Effect::Keeps => before,
+                 Effect::Sets(it) => it,
+             };

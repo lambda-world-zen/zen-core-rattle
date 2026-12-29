@@ -35,6 +35,25 @@ python3 core-rattle/call-table.py "$SOURCE"
 bash core-rattle/prove.sh "$KIT" "$SOURCE" ./proof-work      # about 3 minutes the first time, then seconds
 ```
 
+## arm64 Linux, and Macs
+
+On an Apple silicon Mac the core runs inside the Mac's small Linux machine, since the sandbox is a Linux feature. The
+unofficial arm64 port of Rattle can't link the C library, so [`core-rattle/arm64/compiler.patch`](core-rattle/arm64/compiler.patch)
+gives its compiler the four Linux calls needed to start a program (signal action, fork, execve, wait), declared in
+[`arm64/sys.rt`](core-rattle/arm64/sys.rt). Everything else is the same source as on x86-64.
+
+Ready-built, with checksums: [zen-core-arm64 on Hugging Face](https://huggingface.co/buckets/miguelemosreverte/mr-pinpin-archive/tree/rattle/3237c1496bb7566637d2bacf51c67d8c984d4e56/zen-core-arm64)
+(`zen-core-rattle-aarch64`, and the patched compiler `rattle-aarch64-linux-processes`). To build it yourself on arm64 Linux:
+
+```bash
+bash core-rattle/arm64/build.sh compiler      # the port's compiler with the patch, about 20 seconds
+bash core-rattle/arm64/build.sh core ./zen-core
+```
+
+Checked on 29 December 2026 in the Linux machine of a Mac mini and a MacBook Air: the same 224 escape checks as on x86-64
+(`arm64/check.sh`, which drives Zen's private check script) and the network check. No real Claude or Codex turn has run on it
+there yet. The proof above is of the shared source on x86-64: the port has no prover, so no proof covers the arm64 file.
+
 ## Build on x86-64 Linux
 
 Use a machine with AVX2, Bash, GNU coreutils and a C toolchain. Download
